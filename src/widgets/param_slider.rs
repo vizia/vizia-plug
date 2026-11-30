@@ -521,7 +521,7 @@ impl View for ParamSlider {
                     }
                 }
             }
-            WindowEvent::KeyUp(_, Some(Key::Shift)) => {
+            WindowEvent::KeyUp(_, Some(Key::Named(NamedKey::Shift))) => {
                 // If this happens mid-drag, snap back to the current screen position.
                 if self.drag_active && self.granular_drag_status.is_some() {
                     self.granular_drag_status = None;

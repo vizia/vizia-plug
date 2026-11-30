@@ -5,7 +5,6 @@
 
 use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
-use nice_plug_core::editor::Editor;
 use nice_plug_core::params::persist::PersistentField;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -17,6 +16,8 @@ use vizia::prelude::*;
 pub use vizia;
 
 mod editor;
+pub use editor::ViziaEditor;
+
 pub mod widgets;
 
 use widgets::param_registry::ParamRegistry;
@@ -46,11 +47,11 @@ pub fn create_vizia_editor<F>(
     vizia_state: Arc<ViziaState>,
     theming: ViziaTheming,
     app: F,
-) -> Option<Box<dyn Editor>>
+) -> Option<ViziaEditor>
 where
-    F: Fn(&mut Context, Arc<dyn GuiContext>) + 'static + Send + Sync,
+    F: Fn(&mut Context, GuiContext) + 'static + Send + Sync,
 {
-    Some(Box::new(editor::ViziaEditor {
+    Some(ViziaEditor {
         vizia_state,
         app: Arc::new(app),
         theming,
@@ -66,7 +67,7 @@ where
         emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
         param_registry: ParamRegistry::new(),
         key_inject: editor::KeyInjectState::new(),
-    }))
+    })
 }
 
 /// Controls what level of theming to apply to the editor.

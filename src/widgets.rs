@@ -112,13 +112,14 @@ pub enum GuiContextEvent {
 /// Handles parameter updates for VIZIA GUIs. Registered in
 /// [`ViziaEditor::spawn()`][super::ViziaEditor::spawn()].
 pub(crate) struct ParamModel {
-    pub context: Arc<dyn GuiContext>,
+    pub context: GuiContext,
 }
 
 /// Handles interactions through `WindowEvent` for VIZIA GUIs by updating the `ViziaState`.
 /// Registered in [`ViziaEditor::spawn()`][super::ViziaEditor::spawn()].
+// TODO: remove contenxt, last_inner_window_size
 pub(crate) struct WindowModel {
-    pub context: Arc<dyn GuiContext>,
+    pub context: GuiContext,
     pub vizia_state: Arc<ViziaState>,
 
     /// The last known unscaled logical window size. Used to prevent sending duplicate resize

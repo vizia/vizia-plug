@@ -3,7 +3,11 @@
 use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::debug::*;
-use nice_plug_core::editor::{Editor, Modifiers, ParentWindowHandle, VirtualKeyCode};
+use nice_plug_core::editor::dpi::{LogicalSize, NativeSize, Size};
+use nice_plug_core::editor::{
+    Editor, EditorHandle, HostMethods, Modifiers, ParentWindowHandle, ResizeHint, SizeConstraints,
+    SpawnedEditor, VirtualKeyCode,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,10 +68,10 @@ impl KeyInjectState {
 }
 
 /// An [`Editor`] implementation that calls a vizia draw loop.
-pub(crate) struct ViziaEditor {
+pub struct ViziaEditor {
     pub(crate) vizia_state: Arc<ViziaState>,
     /// The user's app function.
-    pub(crate) app: Arc<dyn Fn(&mut Context, Arc<dyn GuiContext>) + 'static + Send + Sync>,
+    pub(crate) app: Arc<dyn Fn(&mut Context, GuiContext) + 'static + Send + Sync>,
     /// What level of theming to apply. See [`ViziaEditorTheming`].
     pub(crate) theming: ViziaTheming,
 
@@ -95,11 +99,16 @@ pub(crate) struct ViziaEditor {
 }
 
 impl Editor for ViziaEditor {
+    type Handle = ViziaEditorHandle;
+
     fn spawn(
         &self,
-        parent: ParentWindowHandle,
-        context: Arc<dyn GuiContext>,
-    ) -> Box<dyn std::any::Any + Send> {
+        parent: Option<ParentWindowHandle>,
+        wait_for_parent: bool,
+        fallback_scale_factor: Option<f64>,
+        gui_context: GuiContext,
+        host: Option<HostMethods>,
+    ) -> Result<SpawnedEditor<Self::Handle>, Box<dyn std::error::Error>> {
         let app = self.app.clone();
         let vizia_state = self.vizia_state.clone();
         let theming = self.theming;
@@ -138,7 +147,7 @@ impl Editor for ViziaEditor {
             // Any widget can change the parameters by emitting `ParamEvent` events. This model will
             // handle them automatically.
             widgets::ParamModel {
-                context: context.clone(),
+                context: gui_context.clone(),
             }
             .build(cx);
 
@@ -146,7 +155,7 @@ impl Editor for ViziaEditor {
             // `ViziaState`. We'll notify the host when any of these change.
             let current_inner_window_size = EventContext::new(cx).cache.get_bounds(Entity::root());
             widgets::WindowModel {
-                context: context.clone(),
+                context: gui_context.clone(),
                 vizia_state: vizia_state.clone(),
                 last_inner_window_size: AtomicCell::new((
                     current_inner_window_size.width() as u32,
@@ -155,10 +164,10 @@ impl Editor for ViziaEditor {
             }
             .build(cx);
 
-            app(cx, context.clone())
+            app(cx, gui_context.clone())
         })
         .with_scale_policy(
-            system_scaling_factor
+            fallback_scale_factor
                 .map(|factor| WindowScalePolicy::ScaleFactor(factor as f64))
                 .unwrap_or(WindowScalePolicy::SystemScaleFactor),
         )
@@ -226,36 +235,137 @@ impl Editor for ViziaEditor {
             application = application.ignore_default_theme();
         }
 
-        let window = application.open_parented(&parent);
+        let parenting = match (parent, wait_for_parent) {
+            (Some(parent), _) => WindowParentingPolicy::attached(&parent),
+            (None, true) => WindowParentingPolicy::Deferred,
+            (None, false) => WindowParentingPolicy::Detached,
+        };
+        let window = application
+            .create_window(parenting, host.map(host_adapter))
+            .expect("cannot create window");
 
         self.vizia_state.open.store(true, Ordering::Release);
-        Box::new(ViziaEditorHandle {
-            vizia_state: self.vizia_state.clone(),
+        Ok(SpawnedEditor {
+            handle: ViziaEditorHandle {
+                vizia_state: self.vizia_state.clone(),
+                emit_parameters_changed_event: self.emit_parameters_changed_event.clone(),
+                param_registry,
+                key_inject: self.key_inject.clone(),
+            },
             window,
-            param_registry,
         })
     }
 
-    fn size(&self) -> (u32, u32) {
-        // This includes the user scale factor if set, but not any HiDPI scaling
-        self.vizia_state.scaled_logical_size()
+    fn size(&self) -> NativeSize<u32> {
+        // This includes the user scale factor if set. `NativeSize` adds the HiDPI scaling on
+        // platforms that use physical pixels.
+        let (width, height) = self.vizia_state.scaled_logical_size();
+        NativeSize::from_size(
+            Size::Logical(LogicalSize::new(width as f64, height as f64)),
+            1.0f64,
+            // TODO: add vizia state effective_system_scale_factor
+        )
     }
 
-    fn set_scale_factor(&self, factor: f32) -> bool {
-        // If the editor is currently open then the host must not change the current HiDPI scale as
-        // we don't have a way to handle that. Ableton Live does this.
-        if self.vizia_state.is_open() {
-            return false;
+    fn resize_hint(&self) -> ResizeHint {
+        // TODO: take a look at this
+        // TODO: add a self.resize_hint
+        ResizeHint::non_resizable()
+    }
+
+    unsafe fn assume_standalone_in_process(&self) {
+        // TODO: take a look at this
+        // unsafe {
+        //     baseview::assume_standalone_in_process();
+        // }
+    }
+
+    // fn set_scale_factor(&self, factor: f32) -> bool {
+    //     // If the editor is currently open then the host must not change the current HiDPI scale as
+    //     // we don't have a way to handle that. Ableton Live does this.
+    //     if self.vizia_state.is_open() {
+    //         return false;
+    //     }
+
+    //     // We're making things a bit more complicated by having both a system scale factor, which is
+    //     // used for HiDPI and also known to the host, and a user scale factor that the user can use
+    //     // to arbitrarily resize the GUI
+    //     self.scaling_factor.store(Some(factor));
+    //     true
+    // }
+
+    // fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
+    //     // Push the new value into the registry's signals — observers bound via `Binding::new`
+    //     // wake up and rebuild. Also flag a `ParametersChanged` idle event for any widgets that
+    //     // still rely on the older (pre-signal) notification path.
+    //     self.param_registry.flush_all();
+    //     self.emit_parameters_changed_event
+    //         .store(true, Ordering::Relaxed);
+    // }
+
+    // fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
+    //     self.param_registry.flush_all();
+    //     self.emit_parameters_changed_event
+    //         .store(true, Ordering::Relaxed);
+    // }
+
+    // fn param_values_changed(&self) {
+    //     self.param_registry.flush_all();
+    //     self.emit_parameters_changed_event
+    //         .store(true, Ordering::Relaxed);
+    // }
+}
+
+/// Same adapter as in [nice-plug-egui](https://codeberg.org/RustAudio/nice-plug/src/commit/93940e8d43c13c909510db089235f3045b02b6a4/crates/nice-plug-egui/src/editor.rs#L196-L238)
+fn host_adapter(host: HostMethods) -> vizia::baseview::host::Host {
+    struct HostCallbackAdapter {
+        host: Box<dyn nice_plug_core::editor::HostCallbacks>,
+    }
+    impl vizia::baseview::host::HostCallbacks for HostCallbackAdapter {
+        fn request_resize(
+            &mut self,
+            new_size: vizia::baseview::WindowSize,
+        ) -> Result<(), vizia::baseview::HandlerError> {
+            self.host
+                .request_resize(new_size.physical.into(), new_size.scale_factor)
+                .map_err(vizia::baseview::HandlerError::from_boxed)
         }
 
-        // We're making things a bit more complicated by having both a system scale factor, which is
-        // used for HiDPI and also known to the host, and a user scale factor that the user can use
-        // to arbitrarily resize the GUI
-        self.scaling_factor.store(Some(factor));
-        true
+        fn destroyed(&mut self) {
+            self.host.destroyed();
+        }
     }
 
-    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
+    struct HostMainThreadCallerAdapter {
+        host: Box<dyn nice_plug_core::editor::HostMainThreadCaller>,
+    }
+    impl vizia::baseview::host::HostMainThreadCaller for HostMainThreadCallerAdapter {
+        fn call_main_thread(&mut self) {
+            self.host.call_main_thread();
+        }
+    }
+
+    vizia::baseview::host::Host::new()
+        .with_callbacks(HostCallbackAdapter {
+            host: host.callbacks,
+        })
+        .with_main_thread(HostMainThreadCallerAdapter {
+            host: host.main_thread_caller,
+        })
+}
+
+/// The window handle used for [`ViziaEditor`].
+pub struct ViziaEditorHandle {
+    vizia_state: Arc<ViziaState>,
+    // TODO: remove, window handle is passed at all call sites, field no longer needed
+    // window: WindowHandle,
+    emit_parameters_changed_event: Arc<AtomicBool>,
+    param_registry: ParamRegistry,
+    key_inject: Arc<KeyInjectState>,
+}
+
+impl ViziaEditorHandle {
+    fn parameters_changed(&self) {
         // Push the new value into the registry's signals — observers bound via `Binding::new`
         // wake up and rebuild. Also flag a `ParametersChanged` idle event for any widgets that
         // still rely on the older (pre-signal) notification path.
@@ -263,17 +373,77 @@ impl Editor for ViziaEditor {
         self.emit_parameters_changed_event
             .store(true, Ordering::Relaxed);
     }
+}
 
-    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
-        self.param_registry.flush_all();
-        self.emit_parameters_changed_event
-            .store(true, Ordering::Relaxed);
+impl EditorHandle for ViziaEditorHandle {
+    type Window = Window;
+    type Error = ApplicationError;
+
+    fn run_until_closed(window: Self::Window) -> Result<(), Self::Error> {
+        Ok(window.run_until_closed()?)
     }
 
-    fn param_values_changed(&self) {
-        self.param_registry.flush_all();
-        self.emit_parameters_changed_event
-            .store(true, Ordering::Relaxed);
+    fn set_parent(
+        &self,
+        parent: ParentWindowHandle,
+        window: &Self::Window,
+    ) -> Result<(), Self::Error> {
+        Ok(window.set_parent(&parent)?)
+    }
+
+    fn show(&self, window: &Self::Window) -> Result<(), Self::Error> {
+        Ok(window.show()?)
+    }
+
+    fn hide(&self, window: &Self::Window) -> Result<(), Self::Error> {
+        Ok(window.hide()?)
+    }
+
+    fn set_size(
+        &self,
+        new_size: NativeSize<u32>,
+        window: &Self::Window,
+    ) -> Result<(), Self::Error> {
+        window.resize(new_size)?;
+
+        // TODO: take a look at this.
+        // TODO: add vizia state window_logical_size
+        // let logical = new_size
+        //     .cast::<f64>()
+        //     .to_logical(window.size().scale_factor);
+        // self.vizia_state
+        //     .window_logical_size
+        //     .store(Some((logical.width, logical.height)));
+
+        Ok(())
+    }
+
+    // TODO: fallback_scale_factor
+    // fn set_fallback_scale_factor(
+    //     &self,
+    //     scale_factor: f64,
+    //     window: &Self::Window,
+    // ) -> Result<(), Self::Error> {
+    //     self.vizia_state
+    //         .fallback_scale_factor
+    //         .store(Some(scale_factor));
+    //     window.suggest_fallback_scale_factor(scale_factor)
+    // }
+
+    fn host_main_thread_callback(&self, window: &Self::Window) {
+        window.host_main_thread_callback();
+    }
+
+    fn state_changed(&self) {
+        self.parameters_changed();
+    }
+
+    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
+        self.parameters_changed();
+    }
+
+    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
+        self.parameters_changed();
     }
 
     fn on_virtual_key_from_host(
@@ -334,44 +504,86 @@ impl Editor for ViziaEditor {
             VirtualKeyCode::NumpadDivide => Some(KeyInject::Char('/')),
             VirtualKeyCode::Equals => Some(KeyInject::Char('=')),
 
-            VirtualKeyCode::Backspace => {
-                Some(KeyInject::ControlKey(Code::Backspace, Key::Backspace))
+            VirtualKeyCode::Backspace => Some(KeyInject::ControlKey(
+                Code::Backspace,
+                Key::Named(NamedKey::Backspace),
+            )),
+            VirtualKeyCode::Tab => {
+                Some(KeyInject::ControlKey(Code::Tab, Key::Named(NamedKey::Tab)))
             }
-            VirtualKeyCode::Tab => Some(KeyInject::ControlKey(Code::Tab, Key::Tab)),
-            VirtualKeyCode::Return => Some(KeyInject::ControlKey(Code::Enter, Key::Enter)),
-            VirtualKeyCode::NumpadEnter => {
-                Some(KeyInject::ControlKey(Code::NumpadEnter, Key::Enter))
+            VirtualKeyCode::Return => Some(KeyInject::ControlKey(
+                Code::Enter,
+                Key::Named(NamedKey::Enter),
+            )),
+            VirtualKeyCode::NumpadEnter => Some(KeyInject::ControlKey(
+                Code::NumpadEnter,
+                Key::Named(NamedKey::Enter),
+            )),
+            VirtualKeyCode::Pause => Some(KeyInject::ControlKey(
+                Code::Pause,
+                Key::Named(NamedKey::Pause),
+            )),
+            VirtualKeyCode::Escape => Some(KeyInject::ControlKey(
+                Code::Escape,
+                Key::Named(NamedKey::Escape),
+            )),
+            VirtualKeyCode::End => {
+                Some(KeyInject::ControlKey(Code::End, Key::Named(NamedKey::End)))
             }
-            VirtualKeyCode::Pause => Some(KeyInject::ControlKey(Code::Pause, Key::Pause)),
-            VirtualKeyCode::Escape => Some(KeyInject::ControlKey(Code::Escape, Key::Escape)),
-            VirtualKeyCode::End => Some(KeyInject::ControlKey(Code::End, Key::End)),
-            VirtualKeyCode::Home => Some(KeyInject::ControlKey(Code::Home, Key::Home)),
-            VirtualKeyCode::ArrowLeft => {
-                Some(KeyInject::ControlKey(Code::ArrowLeft, Key::ArrowLeft))
+            VirtualKeyCode::Home => Some(KeyInject::ControlKey(
+                Code::Home,
+                Key::Named(NamedKey::Home),
+            )),
+            VirtualKeyCode::ArrowLeft => Some(KeyInject::ControlKey(
+                Code::ArrowLeft,
+                Key::Named(NamedKey::ArrowLeft),
+            )),
+            VirtualKeyCode::ArrowUp => Some(KeyInject::ControlKey(
+                Code::ArrowUp,
+                Key::Named(NamedKey::ArrowUp),
+            )),
+            VirtualKeyCode::ArrowRight => Some(KeyInject::ControlKey(
+                Code::ArrowRight,
+                Key::Named(NamedKey::ArrowRight),
+            )),
+            VirtualKeyCode::ArrowDown => Some(KeyInject::ControlKey(
+                Code::ArrowDown,
+                Key::Named(NamedKey::ArrowDown),
+            )),
+            VirtualKeyCode::PageUp => Some(KeyInject::ControlKey(
+                Code::PageUp,
+                Key::Named(NamedKey::PageUp),
+            )),
+            VirtualKeyCode::PageDown => Some(KeyInject::ControlKey(
+                Code::PageDown,
+                Key::Named(NamedKey::PageDown),
+            )),
+            VirtualKeyCode::Insert => Some(KeyInject::ControlKey(
+                Code::Insert,
+                Key::Named(NamedKey::Insert),
+            )),
+            VirtualKeyCode::Delete => Some(KeyInject::ControlKey(
+                Code::Delete,
+                Key::Named(NamedKey::Delete),
+            )),
+            VirtualKeyCode::F1 => Some(KeyInject::ControlKey(Code::F1, Key::Named(NamedKey::F1))),
+            VirtualKeyCode::F2 => Some(KeyInject::ControlKey(Code::F2, Key::Named(NamedKey::F2))),
+            VirtualKeyCode::F3 => Some(KeyInject::ControlKey(Code::F3, Key::Named(NamedKey::F3))),
+            VirtualKeyCode::F4 => Some(KeyInject::ControlKey(Code::F4, Key::Named(NamedKey::F4))),
+            VirtualKeyCode::F5 => Some(KeyInject::ControlKey(Code::F5, Key::Named(NamedKey::F5))),
+            VirtualKeyCode::F6 => Some(KeyInject::ControlKey(Code::F6, Key::Named(NamedKey::F6))),
+            VirtualKeyCode::F7 => Some(KeyInject::ControlKey(Code::F7, Key::Named(NamedKey::F7))),
+            VirtualKeyCode::F8 => Some(KeyInject::ControlKey(Code::F8, Key::Named(NamedKey::F8))),
+            VirtualKeyCode::F9 => Some(KeyInject::ControlKey(Code::F9, Key::Named(NamedKey::F9))),
+            VirtualKeyCode::F10 => {
+                Some(KeyInject::ControlKey(Code::F10, Key::Named(NamedKey::F10)))
             }
-            VirtualKeyCode::ArrowUp => Some(KeyInject::ControlKey(Code::ArrowUp, Key::ArrowUp)),
-            VirtualKeyCode::ArrowRight => {
-                Some(KeyInject::ControlKey(Code::ArrowRight, Key::ArrowRight))
+            VirtualKeyCode::F11 => {
+                Some(KeyInject::ControlKey(Code::F11, Key::Named(NamedKey::F11)))
             }
-            VirtualKeyCode::ArrowDown => {
-                Some(KeyInject::ControlKey(Code::ArrowDown, Key::ArrowDown))
+            VirtualKeyCode::F12 => {
+                Some(KeyInject::ControlKey(Code::F12, Key::Named(NamedKey::F12)))
             }
-            VirtualKeyCode::PageUp => Some(KeyInject::ControlKey(Code::PageUp, Key::PageUp)),
-            VirtualKeyCode::PageDown => Some(KeyInject::ControlKey(Code::PageDown, Key::PageDown)),
-            VirtualKeyCode::Insert => Some(KeyInject::ControlKey(Code::Insert, Key::Insert)),
-            VirtualKeyCode::Delete => Some(KeyInject::ControlKey(Code::Delete, Key::Delete)),
-            VirtualKeyCode::F1 => Some(KeyInject::ControlKey(Code::F1, Key::F1)),
-            VirtualKeyCode::F2 => Some(KeyInject::ControlKey(Code::F2, Key::F2)),
-            VirtualKeyCode::F3 => Some(KeyInject::ControlKey(Code::F3, Key::F3)),
-            VirtualKeyCode::F4 => Some(KeyInject::ControlKey(Code::F4, Key::F4)),
-            VirtualKeyCode::F5 => Some(KeyInject::ControlKey(Code::F5, Key::F5)),
-            VirtualKeyCode::F6 => Some(KeyInject::ControlKey(Code::F6, Key::F6)),
-            VirtualKeyCode::F7 => Some(KeyInject::ControlKey(Code::F7, Key::F7)),
-            VirtualKeyCode::F8 => Some(KeyInject::ControlKey(Code::F8, Key::F8)),
-            VirtualKeyCode::F9 => Some(KeyInject::ControlKey(Code::F9, Key::F9)),
-            VirtualKeyCode::F10 => Some(KeyInject::ControlKey(Code::F10, Key::F10)),
-            VirtualKeyCode::F11 => Some(KeyInject::ControlKey(Code::F11, Key::F11)),
-            VirtualKeyCode::F12 => Some(KeyInject::ControlKey(Code::F12, Key::F12)),
 
             _ => None,
         };
@@ -396,22 +608,9 @@ impl Editor for ViziaEditor {
     }
 }
 
-/// The window handle used for [`ViziaEditor`].
-struct ViziaEditorHandle {
-    vizia_state: Arc<ViziaState>,
-    window: WindowHandle,
-    param_registry: ParamRegistry,
-}
-
-/// The window handle enum stored within 'WindowHandle' contains raw pointers. Is there a way around
-/// having this requirement?
-unsafe impl Send for ViziaEditorHandle {}
-
 impl Drop for ViziaEditorHandle {
     fn drop(&mut self) {
         self.vizia_state.open.store(false, Ordering::Release);
-        // XXX: This should automatically happen when the handle gets dropped, but apparently not
-        self.window.close();
         self.param_registry.clear_signals();
     }
 }
