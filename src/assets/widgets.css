@@ -80,6 +80,10 @@ param-slider:hover {
   transition: background-color 100ms;
 }
 
+param-slider zstack {
+  size: 1s;
+}
+
 param-slider .fill {
   background-color: #c4c4c4;
   background-color: #ac3535;
@@ -118,6 +122,10 @@ peak-meter .bar {
 
 peak-meter .ticks {
   height: 50%;
+}
+
+peak-meter .ticks vstack {
+  height: 1s;
 }
 
 peak-meter .ticks__tick {
