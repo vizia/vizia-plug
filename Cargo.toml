@@ -14,8 +14,8 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 nice-plug-core = "0.4.2"
-vizia = { git = "https://github.com/vizia/vizia", rev = "fc854bd3a19e37bc3e4772d50498eff8b83370c6", default-features = false, features = ["baseview", "clipboard", "x11"] }
-vizia_reactive = { git = "https://github.com/vizia/vizia", rev = "fc854bd3a19e37bc3e4772d50498eff8b83370c6" }
+vizia = { git = "https://github.com/vizia/vizia", rev = "3455fa67cb692fc4dcccfe749cccae69568d7d17", default-features = false, features = ["baseview", "clipboard", "x11"] }
+vizia_reactive = { git = "https://github.com/vizia/vizia", rev = "3455fa67cb692fc4dcccfe749cccae69568d7d17" }
 # vizia = { path = "../vizia", default_features = false, features = ["baseview", "clipboard", "x11"] }
 
 crossbeam = "0.8"
