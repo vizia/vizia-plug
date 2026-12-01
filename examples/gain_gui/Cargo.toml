@@ -11,5 +11,5 @@ description = "A simple gain plugin with an vizia GUI"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-nice-plug = { version = "0.4.2", features = ["standalone"] }
+nice-plug = { version = "0.4.2", features = ["standalone", "unsafe_standalone_dpi_fix"] }
 vizia_plug = { path = "../../" }

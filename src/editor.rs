@@ -267,46 +267,20 @@ impl Editor for ViziaEditor {
     }
 
     unsafe fn assume_standalone_in_process(&self) {
-        // TODO: take a look at this
-        // unsafe {
-        //     baseview::assume_standalone_in_process();
-        // }
+        // nice-plug lists 4 safety requirements:
+        //
+        // 1. The current binary is a plugin that can be loaded into an external host
+        // 2. Multiple baseview versions are present in the final binary
+        // 3. baseview is being used in conjunction with other platform windowing libraries (e.g. winit, SDL, etc.)
+        // 4. The current process may host other plugins that need to interact with the platform's GUI capabilities.
+        //
+        // The trait guarantees this is called only in standalone mode (1).
+        //
+        // SAFETY: it's the user's responsability to enable `unsafe_standalone_dpi_fix` according to rules (2) (3) and (4).
+        unsafe {
+            vizia::baseview::assume_standalone_in_process();
+        }
     }
-
-    // fn set_scale_factor(&self, factor: f32) -> bool {
-    //     // If the editor is currently open then the host must not change the current HiDPI scale as
-    //     // we don't have a way to handle that. Ableton Live does this.
-    //     if self.vizia_state.is_open() {
-    //         return false;
-    //     }
-
-    //     // We're making things a bit more complicated by having both a system scale factor, which is
-    //     // used for HiDPI and also known to the host, and a user scale factor that the user can use
-    //     // to arbitrarily resize the GUI
-    //     self.scaling_factor.store(Some(factor));
-    //     true
-    // }
-
-    // fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
-    //     // Push the new value into the registry's signals — observers bound via `Binding::new`
-    //     // wake up and rebuild. Also flag a `ParametersChanged` idle event for any widgets that
-    //     // still rely on the older (pre-signal) notification path.
-    //     self.param_registry.flush_all();
-    //     self.emit_parameters_changed_event
-    //         .store(true, Ordering::Relaxed);
-    // }
-
-    // fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
-    //     self.param_registry.flush_all();
-    //     self.emit_parameters_changed_event
-    //         .store(true, Ordering::Relaxed);
-    // }
-
-    // fn param_values_changed(&self) {
-    //     self.param_registry.flush_all();
-    //     self.emit_parameters_changed_event
-    //         .store(true, Ordering::Relaxed);
-    // }
 }
 
 /// Same adapter as in [nice-plug-egui](https://codeberg.org/RustAudio/nice-plug/src/commit/93940e8d43c13c909510db089235f3045b02b6a4/crates/nice-plug-egui/src/editor.rs#L196-L238).
