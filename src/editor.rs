@@ -5,8 +5,8 @@ use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::debug::*;
 use nice_plug_core::editor::dpi::{LogicalSize, NativeSize, Size};
 use nice_plug_core::editor::{
-    Editor, EditorHandle, HostMethods, Modifiers, ParentWindowHandle, ResizeHint, SizeConstraints,
-    SpawnedEditor, VirtualKeyCode,
+    Editor, EditorHandle, HostMethods, Modifiers, ParentWindowHandle, ResizeHint, SpawnedEditor,
+    VirtualKeyCode,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,9 +75,8 @@ pub struct ViziaEditor {
     /// What level of theming to apply. See [`ViziaEditorTheming`].
     pub(crate) theming: ViziaTheming,
 
-    /// The scaling factor reported by the host, if any. On macOS this will never be set and we
-    /// should use the system scaling factor instead.
-    pub(crate) scaling_factor: AtomicCell<Option<f32>>,
+    /// The window's current size in native pixels.
+    pub(crate) window_size: Arc<AtomicCell<Option<NativeSize<u32>>>>,
 
     /// Whether to emit a parameters changed event during the next idle callback. This is set in the
     /// `parameter_values_changed()` implementation and it can be used by widgets to explicitly
@@ -119,7 +118,6 @@ impl Editor for ViziaEditor {
         param_registry.clear_signals();
 
         let (unscaled_width, unscaled_height) = vizia_state.inner_logical_size();
-        let system_scaling_factor = self.scaling_factor.load();
         let user_scale_factor = vizia_state.user_scale_factor();
 
         let mut application = Application::new(move |cx| {
@@ -151,16 +149,8 @@ impl Editor for ViziaEditor {
             }
             .build(cx);
 
-            // And we'll link `WindowEvent::ResizeWindow` and `WindowEvent::SetScale` events to our
-            // `ViziaState`. We'll notify the host when any of these change.
-            let current_inner_window_size = EventContext::new(cx).cache.get_bounds(Entity::root());
             widgets::WindowModel {
-                context: gui_context.clone(),
                 vizia_state: vizia_state.clone(),
-                last_inner_window_size: AtomicCell::new((
-                    current_inner_window_size.width() as u32,
-                    current_inner_window_size.height() as u32,
-                )),
             }
             .build(cx);
 
@@ -168,7 +158,7 @@ impl Editor for ViziaEditor {
         })
         .with_scale_policy(
             fallback_scale_factor
-                .map(|factor| WindowScalePolicy::ScaleFactor(factor as f64))
+                .map(WindowScalePolicy::ScaleFactor)
                 .unwrap_or(WindowScalePolicy::SystemScaleFactor),
         )
         .inner_size((unscaled_width, unscaled_height))
@@ -240,14 +230,17 @@ impl Editor for ViziaEditor {
             (None, true) => WindowParentingPolicy::Deferred,
             (None, false) => WindowParentingPolicy::Detached,
         };
-        let window = application
-            .create_window(parenting, host.map(host_adapter))
-            .expect("cannot create window");
+        self.window_size.store(None);
+        let window = application.create_window(
+            parenting,
+            host.map(|host| host_adapter(host, self.window_size.clone())),
+        )?;
 
         self.vizia_state.open.store(true, Ordering::Release);
         Ok(SpawnedEditor {
             handle: ViziaEditorHandle {
                 vizia_state: self.vizia_state.clone(),
+                window_size: self.window_size.clone(),
                 emit_parameters_changed_event: self.emit_parameters_changed_event.clone(),
                 param_registry,
                 key_inject: self.key_inject.clone(),
@@ -257,20 +250,20 @@ impl Editor for ViziaEditor {
     }
 
     fn size(&self) -> NativeSize<u32> {
-        // This includes the user scale factor if set. `NativeSize` adds the HiDPI scaling on
-        // platforms that use physical pixels.
+        if let Some(size) = self.window_size.load() {
+            return size;
+        }
+
         let (width, height) = self.vizia_state.scaled_logical_size();
         NativeSize::from_size(
             Size::Logical(LogicalSize::new(width as f64, height as f64)),
-            1.0f64,
-            // TODO: add vizia state effective_system_scale_factor
+            1.0,
         )
     }
 
     fn resize_hint(&self) -> ResizeHint {
         // TODO: take a look at this
-        // TODO: add a self.resize_hint
-        ResizeHint::non_resizable()
+        ResizeHint::resizable()
     }
 
     unsafe fn assume_standalone_in_process(&self) {
@@ -316,19 +309,28 @@ impl Editor for ViziaEditor {
     // }
 }
 
-/// Same adapter as in [nice-plug-egui](https://codeberg.org/RustAudio/nice-plug/src/commit/93940e8d43c13c909510db089235f3045b02b6a4/crates/nice-plug-egui/src/editor.rs#L196-L238)
-fn host_adapter(host: HostMethods) -> vizia::baseview::host::Host {
+/// Same adapter as in [nice-plug-egui](https://codeberg.org/RustAudio/nice-plug/src/commit/93940e8d43c13c909510db089235f3045b02b6a4/crates/nice-plug-egui/src/editor.rs#L196-L238).
+fn host_adapter(
+    host: HostMethods,
+    window_size: Arc<AtomicCell<Option<NativeSize<u32>>>>,
+) -> vizia::baseview::host::Host {
     struct HostCallbackAdapter {
         host: Box<dyn nice_plug_core::editor::HostCallbacks>,
+        window_size: Arc<AtomicCell<Option<NativeSize<u32>>>>,
     }
     impl vizia::baseview::host::HostCallbacks for HostCallbackAdapter {
         fn request_resize(
             &mut self,
             new_size: vizia::baseview::WindowSize,
         ) -> Result<(), vizia::baseview::HandlerError> {
+            let size: Size = new_size.physical.into();
             self.host
-                .request_resize(new_size.physical.into(), new_size.scale_factor)
-                .map_err(vizia::baseview::HandlerError::from_boxed)
+                .request_resize(size, new_size.scale_factor)
+                .map_err(vizia::baseview::HandlerError::from_boxed)?;
+
+            self.window_size
+                .store(Some(NativeSize::from_size(size, new_size.scale_factor)));
+            Ok(())
         }
 
         fn destroyed(&mut self) {
@@ -348,6 +350,7 @@ fn host_adapter(host: HostMethods) -> vizia::baseview::host::Host {
     vizia::baseview::host::Host::new()
         .with_callbacks(HostCallbackAdapter {
             host: host.callbacks,
+            window_size,
         })
         .with_main_thread(HostMainThreadCallerAdapter {
             host: host.main_thread_caller,
@@ -357,8 +360,8 @@ fn host_adapter(host: HostMethods) -> vizia::baseview::host::Host {
 /// The window handle used for [`ViziaEditor`].
 pub struct ViziaEditorHandle {
     vizia_state: Arc<ViziaState>,
-    // TODO: remove, window handle is passed at all call sites, field no longer needed
-    // window: WindowHandle,
+    /// Shared with [`ViziaEditor::window_size`].
+    window_size: Arc<AtomicCell<Option<NativeSize<u32>>>>,
     emit_parameters_changed_event: Arc<AtomicBool>,
     param_registry: ParamRegistry,
     key_inject: Arc<KeyInjectState>,
@@ -405,30 +408,17 @@ impl EditorHandle for ViziaEditorHandle {
         window: &Self::Window,
     ) -> Result<(), Self::Error> {
         window.resize(new_size)?;
-
-        // TODO: take a look at this.
-        // TODO: add vizia state window_logical_size
-        // let logical = new_size
-        //     .cast::<f64>()
-        //     .to_logical(window.size().scale_factor);
-        // self.vizia_state
-        //     .window_logical_size
-        //     .store(Some((logical.width, logical.height)));
-
+        self.window_size.store(Some(new_size));
         Ok(())
     }
 
-    // TODO: fallback_scale_factor
-    // fn set_fallback_scale_factor(
-    //     &self,
-    //     scale_factor: f64,
-    //     window: &Self::Window,
-    // ) -> Result<(), Self::Error> {
-    //     self.vizia_state
-    //         .fallback_scale_factor
-    //         .store(Some(scale_factor));
-    //     window.suggest_fallback_scale_factor(scale_factor)
-    // }
+    fn set_fallback_scale_factor(
+        &self,
+        scale_factor: f64,
+        window: &Self::Window,
+    ) -> Result<(), Self::Error> {
+        Ok(window.suggest_fallback_scale_factor(scale_factor)?)
+    }
 
     fn host_main_thread_callback(&self, window: &Self::Window) {
         window.host_main_thread_callback();
@@ -611,6 +601,7 @@ impl EditorHandle for ViziaEditorHandle {
 impl Drop for ViziaEditorHandle {
     fn drop(&mut self) {
         self.vizia_state.open.store(false, Ordering::Release);
+        self.window_size.store(None);
         self.param_registry.clear_signals();
     }
 }
