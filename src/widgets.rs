@@ -20,12 +20,14 @@ mod param_button;
 pub mod param_registry;
 mod param_slider;
 mod peak_meter;
+mod resize_handle;
 pub mod util;
 
 pub use generic_ui::GenericUi;
 pub use param_button::{ParamButton, ParamButtonExt};
 pub use param_slider::{ParamSlider, ParamSliderExt, ParamSliderStyle};
 pub use peak_meter::PeakMeter;
+pub use resize_handle::GlobalScaleResizeHandle;
 
 /// Register the default theme for the widgets exported by this module. This is automatically called
 /// for you when using [`create_vizia_editor()`][super::create_vizia_editor()].
@@ -142,11 +144,25 @@ impl Model for WindowModel {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|gui_context_event, meta| match gui_context_event {
             GuiContextEvent::Resize => {
+                // TODO: This event sounds useless now. Previously it was used to pull size_fn's new value and resize.
+                // TODO: safe for deletion?
+                // TODO: maybe keep it as a way for the user to force a window size reset?
                 let (width, height) = self.vizia_state.inner_logical_size();
                 cx.emit(WindowEvent::SetSize(WindowSize::new(width, height)));
 
                 meta.consume();
             }
+        });
+
+        event.map(|window_event, _| match window_event {
+            WindowEvent::SetSize(size) => {
+                self.vizia_state
+                    .set_inner_logical_size((size.width, size.height));
+            }
+            WindowEvent::SetUserScale(factor) => {
+                self.vizia_state.set_user_scale_factor(*factor);
+            }
+            _ => {}
         });
     }
 }
