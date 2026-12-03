@@ -80,6 +80,10 @@ param-slider:hover {
   transition: background-color 100ms;
 }
 
+param-slider zstack {
+  size: 1s;
+}
+
 param-slider .fill {
   background-color: #c4c4c4;
   background-color: #ac3535;
@@ -120,6 +124,10 @@ peak-meter .ticks {
   height: 50%;
 }
 
+peak-meter .ticks vstack {
+  height: 1s;
+}
+
 peak-meter .ticks__tick {
   background-color: #0a0a0a;
   top: 0px;
@@ -135,7 +143,7 @@ peak-meter .ticks__label {
   right: 1s;
 }
 
-resize-handle {
+global-scale-resize-handle {
   bottom: 0px;
   color: #696969;
   height: 20px;
@@ -149,8 +157,8 @@ resize-handle {
   z-index: 1337;
 }
 
-resize-handle:active,
-resize-handle:hover {
+global-scale-resize-handle:active,
+global-scale-resize-handle.triangle-hover {
   opacity: 0.8;
   transition: opacity 100ms;
 }

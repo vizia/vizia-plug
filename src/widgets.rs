@@ -5,7 +5,6 @@
 //! None of these widgets are finalized, and their sizes or looks can change at any point. Feel free
 //! to copy the widgets and modify them to your personal taste.
 
-use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::debug::*;
 use nice_plug_core::params::Param;
@@ -21,12 +20,14 @@ mod param_button;
 pub mod param_registry;
 mod param_slider;
 mod peak_meter;
+mod resize_handle;
 pub mod util;
 
 pub use generic_ui::GenericUi;
 pub use param_button::{ParamButton, ParamButtonExt};
 pub use param_slider::{ParamSlider, ParamSliderExt, ParamSliderStyle};
 pub use peak_meter::PeakMeter;
+pub use resize_handle::GlobalScaleResizeHandle;
 
 /// Register the default theme for the widgets exported by this module. This is automatically called
 /// for you when using [`create_vizia_editor()`][super::create_vizia_editor()].
@@ -112,18 +113,13 @@ pub enum GuiContextEvent {
 /// Handles parameter updates for VIZIA GUIs. Registered in
 /// [`ViziaEditor::spawn()`][super::ViziaEditor::spawn()].
 pub(crate) struct ParamModel {
-    pub context: Arc<dyn GuiContext>,
+    pub context: GuiContext,
 }
 
 /// Handles interactions through `WindowEvent` for VIZIA GUIs by updating the `ViziaState`.
 /// Registered in [`ViziaEditor::spawn()`][super::ViziaEditor::spawn()].
 pub(crate) struct WindowModel {
-    pub context: Arc<dyn GuiContext>,
     pub vizia_state: Arc<ViziaState>,
-
-    /// The last known unscaled logical window size. Used to prevent sending duplicate resize
-    /// requests.
-    pub last_inner_window_size: AtomicCell<(u32, u32)>,
 }
 
 impl Model for ParamModel {
@@ -148,56 +144,26 @@ impl Model for WindowModel {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|gui_context_event, meta| match gui_context_event {
             GuiContextEvent::Resize => {
-                // This will trigger a `WindowEvent::GeometryChanged`, which in turn causes the
-                // handler below this to be fired
+                // TODO: This event sounds useless now. Previously it was used to pull size_fn's new value and resize.
+                // TODO: safe for deletion?
+                // TODO: maybe keep it as a way for the user to force a window size reset?
                 let (width, height) = self.vizia_state.inner_logical_size();
-                //cx.set_window_size(WindowSize { width, height });
+                cx.emit(WindowEvent::SetSize(WindowSize::new(width, height)));
 
                 meta.consume();
             }
         });
 
-        // This gets fired whenever the inner window gets resized
-        // event.map(|window_event, _| {
-        //     if let WindowEvent::GeometryChanged { .. } = window_event {
-        //         let logical_size = (cx.window_size().width, cx.window_size().height);
-        //         // `self.vizia_state.inner_logical_size()` should match `logical_size`. Since it's
-        //         // computed we need to store the last logical size on this object.
-        //         nice_debug_assert_eq!(
-        //             logical_size,
-        //             self.vizia_state.inner_logical_size(),
-        //             "The window size set on the vizia context does not match the size returned by \
-        //              'ViziaState::size_fn'"
-        //         );
-        //         let old_logical_size @ (old_logical_width, old_logical_height) =
-        //             self.last_inner_window_size.load();
-        //         let scale_factor = cx.user_scale_factor();
-        //         let old_user_scale_factor = self.vizia_state.scale_factor.load();
-
-        //         // Don't do anything if the current size already matches the new size, this could
-        //         // otherwise also cause a feedback loop on resize failure
-        //         if logical_size == old_logical_size && scale_factor == old_user_scale_factor {
-        //             return;
-        //         }
-
-        //         // Our embedded baseview window will have already been resized. If the host does not
-        //         // accept our new size, then we'll try to undo that
-        //         self.last_inner_window_size.store(logical_size);
-        //         self.vizia_state.scale_factor.store(scale_factor);
-        //         if !self.context.request_resize() {
-        //             self.last_inner_window_size.store(old_logical_size);
-        //             self.vizia_state.scale_factor.store(old_user_scale_factor);
-
-        //             // This will cause the window's size to be reverted on the next event loop
-        //             // NOTE: Is resizing back the correct behavior now that the size is computed?
-        //             cx.set_window_size(WindowSize {
-        //                 width: old_logical_width,
-        //                 height: old_logical_height,
-        //             });
-        //             cx.set_user_scale_factor(old_user_scale_factor);
-        //         }
-        //     }
-        // });
+        event.map(|window_event, _| match window_event {
+            WindowEvent::SetSize(size) => {
+                self.vizia_state
+                    .set_inner_logical_size((size.width, size.height));
+            }
+            WindowEvent::SetUserScale(factor) => {
+                self.vizia_state.set_user_scale_factor(*factor);
+            }
+            _ => {}
+        });
     }
 }
 

@@ -5,7 +5,7 @@
 
 use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
-use nice_plug_core::editor::Editor;
+use nice_plug_core::editor::ResizeHint;
 use nice_plug_core::params::persist::PersistentField;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -17,16 +17,19 @@ use vizia::prelude::*;
 pub use vizia;
 
 mod editor;
+pub use editor::ViziaEditor;
+
 pub mod widgets;
 
 use widgets::param_registry::ParamRegistry;
 
 /// Create an [`Editor`] instance using a [`vizia`][::vizia] GUI. The [`ViziaState`] passed to this
-/// function contains the GUI's intitial size, and this is kept in sync whenever the GUI gets
-/// resized. You can also use this to know if the GUI is open, so you can avoid performing
-/// potentially expensive calculations while the GUI is not open. If you want this size to be
-/// persisted when restoring a plugin instance, then you can store it in a `#[persist = "key"]`
-/// field on your parameters struct.
+/// function contains the GUI's initial size and user scale factor, and both are kept in sync
+/// whenever the host resizes the GUI or the GUI emits [`WindowEvent::SetSize`] or
+/// [`WindowEvent::SetUserScale`]. You can also use this to know if the GUI is open, so you can
+/// avoid performing potentially expensive calculations while the GUI is not open. If you want the
+/// size and scale to be persisted when restoring a plugin instance, then you can store the state
+/// in a `#[persist = "key"]` field on your parameters struct.
 ///
 /// The [`GuiContext`] is also passed to the app function. This is only meant for saving and
 /// restoring state as part of your plugin's preset handling. You should not interact with this
@@ -46,27 +49,21 @@ pub fn create_vizia_editor<F>(
     vizia_state: Arc<ViziaState>,
     theming: ViziaTheming,
     app: F,
-) -> Option<Box<dyn Editor>>
+) -> Option<ViziaEditor>
 where
-    F: Fn(&mut Context, Arc<dyn GuiContext>) + 'static + Send + Sync,
+    F: Fn(&mut Context, GuiContext) + 'static + Send + Sync,
 {
-    Some(Box::new(editor::ViziaEditor {
+    Some(ViziaEditor {
         vizia_state,
         app: Arc::new(app),
         theming,
 
-        // TODO: We can't get the size of the window when baseview does its own scaling, so if the
-        //       host does not set a scale factor on Windows or Linux we should just use a factor of
-        //       1. That may make the GUI tiny but it also prevents it from getting cut off.
-        #[cfg(target_os = "macos")]
-        scaling_factor: AtomicCell::new(None),
-        #[cfg(not(target_os = "macos"))]
-        scaling_factor: AtomicCell::new(Some(1.0)),
+        scaling_ctx: editor::SystemScalingContext::new(),
 
         emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
         param_registry: ParamRegistry::new(),
         key_inject: editor::KeyInjectState::new(),
-    }))
+    })
 }
 
 /// Controls what level of theming to apply to the editor.
@@ -86,35 +83,38 @@ pub enum ViziaTheming {
     Custom,
 }
 
-/// State for an `vizia_plug` editor. The scale factor can be manipulated at runtime using
-/// `cx.set_user_scale_factor()`.
+/// State for an `vizia_plug` editor. The user scale factor can be changed at runtime by emitting
+/// [`WindowEvent::SetUserScale`] from the GUI.
 #[derive(Serialize, Deserialize)]
 pub struct ViziaState {
-    /// A function that returns the window's current size in logical pixels, before any sort of
-    /// scaling is applied. This size can be computed based on the plugin's current state.
-    #[serde(skip, default = "empty_size_fn")]
-    size_fn: Box<dyn Fn() -> (u32, u32) + Send + Sync>,
+    /// The window's initial size in logical pixels, used until a size has been stored.
+    #[serde(skip)]
+    default_size: (u32, u32),
+    /// The window's size in logical pixels before the user scale factor.
+    #[serde(
+        default,
+        with = "nice_plug_core::params::persist::serialize_atomic_cell"
+    )]
+    size: AtomicCell<Option<(u32, u32)>>,
     /// A scale factor that should be applied to `size` separate from from any system HiDPI scaling.
     /// This can be used to allow GUIs to be scaled uniformly.
     #[serde(with = "nice_plug_core::params::persist::serialize_atomic_cell")]
     scale_factor: AtomicCell<f64>,
+    /// Resize configuration.
+    #[serde(skip)]
+    resize_hint: AtomicCell<ResizeHint>,
     /// Whether the editor's window is currently open.
     #[serde(skip)]
     open: AtomicBool,
 }
 
-/// A default implementation for `size_fn` needed to be able to derive the `Deserialize` trait.
-fn empty_size_fn() -> Box<dyn Fn() -> (u32, u32) + Send + Sync> {
-    Box::new(|| (0, 0))
-}
-
 impl Debug for ViziaState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (width, height) = (self.size_fn)();
-
         f.debug_struct("ViziaState")
-            .field("size_fn", &format!("<fn> ({}, {})", width, height))
+            .field("default_size", &self.default_size)
+            .field("size", &self.size.load())
             .field("scale_factor", &self.scale_factor)
+            .field("resize_hint", &self.resize_hint.load())
             .field("open", &self.open)
             .finish()
     }
@@ -122,6 +122,7 @@ impl Debug for ViziaState {
 
 impl<'a> PersistentField<'a, ViziaState> for Arc<ViziaState> {
     fn set(&self, new_value: ViziaState) {
+        self.size.store(new_value.size.load());
         self.scale_factor.store(new_value.scale_factor.load());
     }
 
@@ -134,30 +135,36 @@ impl<'a> PersistentField<'a, ViziaState> for Arc<ViziaState> {
 }
 
 impl ViziaState {
-    /// Initialize the GUI's state. This value can be passed to [`create_vizia_editor()`]. The
-    /// callback always returns the window's current size is in logical pixels, so before it is
-    /// multiplied by the DPI scaling factor. This size can be computed based on the plugin's
-    /// current state.
-    pub fn new(size_fn: impl Fn() -> (u32, u32) + Send + Sync + 'static) -> Arc<ViziaState> {
+    /// Initialize the GUI's state. This value can be passed to [`create_vizia_editor()`].
+    pub fn new(size: (u32, u32)) -> Arc<ViziaState> {
         Arc::new(ViziaState {
-            size_fn: Box::new(size_fn),
+            default_size: size,
+            size: AtomicCell::new(None),
             scale_factor: AtomicCell::new(1.0),
+            resize_hint: AtomicCell::new(ResizeHint::default()),
             open: AtomicBool::new(false),
         })
     }
 
-    /// The same as [`new()`][Self::new()], but with a separate initial scale factor. This scale
-    /// factor gets applied on top of any HiDPI scaling, and it can be modified at runtime by
-    /// changing `cx.set_user_scale_factor()`.
-    pub fn new_with_default_scale_factor(
-        size_fn: impl Fn() -> (u32, u32) + Send + Sync + 'static,
-        default_scale_factor: f64,
-    ) -> Arc<ViziaState> {
-        Arc::new(ViziaState {
-            size_fn: Box::new(size_fn),
-            scale_factor: AtomicCell::new(default_scale_factor),
-            open: AtomicBool::new(false),
-        })
+    /// Configures the initial user scale factor.
+    pub fn with_user_scale_factor(self: Arc<Self>, factor: f64) -> Arc<Self> {
+        self.set_user_scale_factor(factor);
+        self
+    }
+
+    /// Configures how the host may resize the editor.
+    pub fn with_resize_hint(self: Arc<Self>, resize_hint: ResizeHint) -> Arc<Self> {
+        self.set_resize_hint(resize_hint);
+        self
+    }
+
+    pub fn resize_hint(&self) -> ResizeHint {
+        self.resize_hint.load()
+    }
+
+    /// Change how the host may resize the editor.
+    pub fn set_resize_hint(&self, resize_hint: ResizeHint) {
+        self.resize_hint.store(resize_hint);
     }
 
     /// Returns a `(width, height)` pair for the current size of the GUI in logical pixels, after
@@ -175,26 +182,21 @@ impl ViziaState {
     /// Returns a `(width, height)` pair for the current size of the GUI in logical pixels before
     /// applying the user scale factor.
     pub fn inner_logical_size(&self) -> (u32, u32) {
-        (self.size_fn)()
+        self.size.load().unwrap_or(self.default_size)
+    }
+
+    /// Store the GUI's size in logical pixels before applying the user scale factor.
+    pub fn set_inner_logical_size(&self, size: (u32, u32)) {
+        self.size.store(Some(size));
     }
 
     /// Get the non-DPI related uniform scaling factor the GUI's size will be multiplied with. This
-    /// can be changed by changing `cx.user_scale_factor`.
+    /// changes when the GUI emits [`WindowEvent::SetUserScale`].
     pub fn user_scale_factor(&self) -> f64 {
         self.scale_factor.load()
     }
 
-    /// Set the non-DPI related uniform scaling factor the GUI's size will be multiplied with.
-    ///
-    /// `Editor::size()` reads this via [`Self::scaled_logical_size`], so updating it before
-    /// calling [`nice_plug::context::gui::GuiContext::request_resize`] makes the host see the
-    /// freshly-zoomed dimensions and resize its parent window to match.
-    ///
-    /// On its own, this only changes what the host is told. To make the embedded vizia window
-    /// actually re-lay-out at the new scale, emit
-    /// [`vizia::prelude::WindowEvent::SetUserScale`] from the same handler. The
-    /// `vizia_baseview` backend handles that event by resizing the embedded window, bumping
-    /// `style.dpi_factor`, and refreshing the render surface in lockstep.
+    /// Store the GUI's user scale factor.
     pub fn set_user_scale_factor(&self, factor: f64) {
         self.scale_factor.store(factor);
     }

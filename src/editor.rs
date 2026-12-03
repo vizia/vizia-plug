@@ -3,7 +3,11 @@
 use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::debug::*;
-use nice_plug_core::editor::{Editor, Modifiers, ParentWindowHandle, VirtualKeyCode};
+use nice_plug_core::editor::dpi::{LogicalSize, NativeSize, Size};
+use nice_plug_core::editor::{
+    Editor, EditorHandle, HostMethods, Modifiers, ParentWindowHandle, ResizeHint, SpawnedEditor,
+    VirtualKeyCode,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,17 +67,90 @@ impl KeyInjectState {
     }
 }
 
+/// Contains scale factors from the different sources.
+/// This is used in an attempt to fix initial window size and
+/// DPI changes.
+//
+// This is only a concern for __plugins__, where hosts interact
+// differently with clap vs vst3.
+//
+// The initial window size depends on advertised values for fallback scale factor and window size.
+// These can be "suggested" by the host or provided by baseview.
+// Under different types of hosts and plugin formats, the data is reported differently.
+pub(crate) struct SystemScalingContext {
+    /// The host reported scale factor.
+    /// Preferred until [`SystemScalingContext::scale_factor`] is provided.
+    fallback_scale_factor: AtomicCell<Option<f64>>,
+    /// The baseview reported scale factor.
+    /// This exists after being provided a parent handle.
+    scale_factor: AtomicCell<Option<f64>>,
+    /// A flag which disables window size adjustments after the first window show.
+    settled: AtomicBool,
+    /// Set when the host applied a size the GUI doesn't want before the size [`SystemScalingContext::settled`].
+    pending_correction: AtomicBool,
+}
+
+impl SystemScalingContext {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fallback_scale_factor: AtomicCell::new(None),
+            scale_factor: AtomicCell::new(None),
+            settled: AtomicBool::new(false),
+            pending_correction: AtomicBool::new(false),
+        })
+    }
+
+    /// Reset values when a window is created or closed.
+    fn reset(&self) {
+        self.scale_factor.store(None);
+        self.settled.store(false, Ordering::Release);
+        self.pending_correction.store(false, Ordering::Release);
+    }
+
+    /// The best known system scale factor.
+    fn scale_factor(&self) -> f64 {
+        self.scale_factor
+            .load()
+            .or(self.fallback_scale_factor.load())
+            .unwrap_or(1.0)
+    }
+
+    /// The size in native pixels, and the system scale factor used to compute it.
+    fn size_of(&self, vizia_state: &ViziaState) -> (NativeSize<u32>, f64) {
+        let (width, height) = vizia_state.inner_logical_size();
+        let user_scale = vizia_state.user_scale_factor();
+        let scale_factor = self.scale_factor();
+        let size = NativeSize::from_size(
+            Size::Logical(LogicalSize::new(
+                width as f64 * user_scale,
+                height as f64 * user_scale,
+            )),
+            scale_factor,
+        );
+
+        (size, scale_factor)
+    }
+
+    fn matches(&self, vizia_state: &ViziaState, next: NativeSize<u32>) -> bool {
+        if self.settled.load(Ordering::Acquire) {
+            return true;
+        }
+
+        let (now, _) = self.size_of(vizia_state);
+        return now.width == next.width && now.height == next.height;
+    }
+}
+
 /// An [`Editor`] implementation that calls a vizia draw loop.
-pub(crate) struct ViziaEditor {
+pub struct ViziaEditor {
     pub(crate) vizia_state: Arc<ViziaState>,
     /// The user's app function.
-    pub(crate) app: Arc<dyn Fn(&mut Context, Arc<dyn GuiContext>) + 'static + Send + Sync>,
+    pub(crate) app: Arc<dyn Fn(&mut Context, GuiContext) + 'static + Send + Sync>,
     /// What level of theming to apply. See [`ViziaEditorTheming`].
     pub(crate) theming: ViziaTheming,
 
-    /// The scaling factor reported by the host, if any. On macOS this will never be set and we
-    /// should use the system scaling factor instead.
-    pub(crate) scaling_factor: AtomicCell<Option<f32>>,
+    /// Scale factors and pending size corrections. See [`SystemScalingContext`].
+    pub(crate) scaling_ctx: Arc<SystemScalingContext>,
 
     /// Whether to emit a parameters changed event during the next idle callback. This is set in the
     /// `parameter_values_changed()` implementation and it can be used by widgets to explicitly
@@ -95,11 +172,16 @@ pub(crate) struct ViziaEditor {
 }
 
 impl Editor for ViziaEditor {
+    type Handle = ViziaEditorHandle;
+
     fn spawn(
         &self,
-        parent: ParentWindowHandle,
-        context: Arc<dyn GuiContext>,
-    ) -> Box<dyn std::any::Any + Send> {
+        parent: Option<ParentWindowHandle>,
+        wait_for_parent: bool,
+        fallback_scale_factor: Option<f64>,
+        gui_context: GuiContext,
+        host: Option<HostMethods>,
+    ) -> Result<SpawnedEditor<Self::Handle>, Box<dyn std::error::Error>> {
         let app = self.app.clone();
         let vizia_state = self.vizia_state.clone();
         let theming = self.theming;
@@ -110,7 +192,6 @@ impl Editor for ViziaEditor {
         param_registry.clear_signals();
 
         let (unscaled_width, unscaled_height) = vizia_state.inner_logical_size();
-        let system_scaling_factor = self.scaling_factor.load();
         let user_scale_factor = vizia_state.user_scale_factor();
 
         let mut application = Application::new(move |cx| {
@@ -138,28 +219,20 @@ impl Editor for ViziaEditor {
             // Any widget can change the parameters by emitting `ParamEvent` events. This model will
             // handle them automatically.
             widgets::ParamModel {
-                context: context.clone(),
+                context: gui_context.clone(),
             }
             .build(cx);
 
-            // And we'll link `WindowEvent::ResizeWindow` and `WindowEvent::SetScale` events to our
-            // `ViziaState`. We'll notify the host when any of these change.
-            let current_inner_window_size = EventContext::new(cx).cache.get_bounds(Entity::root());
             widgets::WindowModel {
-                context: context.clone(),
                 vizia_state: vizia_state.clone(),
-                last_inner_window_size: AtomicCell::new((
-                    current_inner_window_size.width() as u32,
-                    current_inner_window_size.height() as u32,
-                )),
             }
             .build(cx);
 
-            app(cx, context.clone())
+            app(cx, gui_context.clone())
         })
         .with_scale_policy(
-            system_scaling_factor
-                .map(|factor| WindowScalePolicy::ScaleFactor(factor as f64))
+            fallback_scale_factor
+                .map(WindowScalePolicy::ScaleFactor)
                 .unwrap_or(WindowScalePolicy::SystemScaleFactor),
         )
         .inner_size((unscaled_width, unscaled_height))
@@ -167,7 +240,23 @@ impl Editor for ViziaEditor {
         .on_idle({
             let emit_parameters_changed_event = self.emit_parameters_changed_event.clone();
             let key_inject = self.key_inject.clone();
+            let size_tracking = self.scaling_ctx.clone();
+            let vizia_state = self.vizia_state.clone();
             move |cx| {
+                // The host applied a size from before a DPI change.
+                if size_tracking
+                    .pending_correction
+                    .swap(false, Ordering::AcqRel)
+                {
+                    // Correct only once. This avoids feedback loops if the host refuses to resize.
+                    size_tracking.settled.store(true, Ordering::Release);
+                    let (width, height) = vizia_state.inner_logical_size();
+                    EventContext::new(cx).emit_to(
+                        Entity::root(),
+                        WindowEvent::SetSize(WindowSize::new(width, height)),
+                    );
+                }
+
                 if emit_parameters_changed_event
                     .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
@@ -226,36 +315,132 @@ impl Editor for ViziaEditor {
             application = application.ignore_default_theme();
         }
 
-        let window = application.open_parented(&parent);
+        let parenting = match (parent, wait_for_parent) {
+            (Some(parent), _) => WindowParentingPolicy::attached(&parent),
+            (None, true) => WindowParentingPolicy::Deferred,
+            (None, false) => WindowParentingPolicy::Detached,
+        };
+
+        self.scaling_ctx.reset();
+        if let Some(scale_factor) = fallback_scale_factor {
+            self.scaling_ctx
+                .fallback_scale_factor
+                .store(Some(scale_factor));
+        }
+
+        let window = application.create_window(
+            parenting,
+            host.map(|host| host_adapter(host, self.scaling_ctx.clone())),
+        )?;
+
+        // If already parented, the scale factor can be queried and set.
+        if parent.is_some() {
+            self.scaling_ctx
+                .scale_factor
+                .store(Some(window.size().scale_factor));
+        }
 
         self.vizia_state.open.store(true, Ordering::Release);
-        Box::new(ViziaEditorHandle {
-            vizia_state: self.vizia_state.clone(),
+        Ok(SpawnedEditor {
+            handle: ViziaEditorHandle {
+                vizia_state: self.vizia_state.clone(),
+                scaling_ctx: self.scaling_ctx.clone(),
+                emit_parameters_changed_event: self.emit_parameters_changed_event.clone(),
+                param_registry,
+                key_inject: self.key_inject.clone(),
+            },
             window,
-            param_registry,
         })
     }
 
-    fn size(&self) -> (u32, u32) {
-        // This includes the user scale factor if set, but not any HiDPI scaling
-        self.vizia_state.scaled_logical_size()
+    fn size(&self) -> NativeSize<u32> {
+        let (size, _) = self.scaling_ctx.size_of(&self.vizia_state);
+        size
     }
 
-    fn set_scale_factor(&self, factor: f32) -> bool {
-        // If the editor is currently open then the host must not change the current HiDPI scale as
-        // we don't have a way to handle that. Ableton Live does this.
-        if self.vizia_state.is_open() {
-            return false;
+    fn resize_hint(&self) -> ResizeHint {
+        self.vizia_state.resize_hint()
+    }
+
+    unsafe fn assume_standalone_in_process(&self) {
+        // nice-plug lists 4 safety requirements:
+        //
+        // 1. The current binary is a plugin that can be loaded into an external host
+        // 2. Multiple baseview versions are present in the final binary
+        // 3. baseview is being used in conjunction with other platform windowing libraries (e.g. winit, SDL, etc.)
+        // 4. The current process may host other plugins that need to interact with the platform's GUI capabilities.
+        //
+        // The trait guarantees this is called only in standalone mode (1).
+        //
+        // SAFETY: it's the user's responsability to enable `unsafe_standalone_dpi_fix` according to rules (2) (3) and (4).
+        unsafe {
+            vizia::baseview::assume_standalone_in_process();
+        }
+    }
+}
+
+/// Same adapter as in [nice-plug-egui](https://codeberg.org/RustAudio/nice-plug/src/commit/93940e8d43c13c909510db089235f3045b02b6a4/crates/nice-plug-egui/src/editor.rs#L196-L238).
+fn host_adapter(
+    host: HostMethods,
+    scaling_ctx: Arc<SystemScalingContext>,
+) -> vizia::baseview::host::Host {
+    struct HostCallbackAdapter {
+        host: Box<dyn nice_plug_core::editor::HostCallbacks>,
+        scaling_ctx: Arc<SystemScalingContext>,
+    }
+    impl vizia::baseview::host::HostCallbacks for HostCallbackAdapter {
+        fn request_resize(
+            &mut self,
+            new_size: vizia::baseview::WindowSize,
+        ) -> Result<(), vizia::baseview::HandlerError> {
+            let size: Size = new_size.physical.into();
+            self.host
+                .request_resize(size, new_size.scale_factor)
+                .map_err(vizia::baseview::HandlerError::from_boxed)?;
+
+            // This is baseview reported, it's the real system scale factor.
+            self.scaling_ctx
+                .scale_factor
+                .store(Some(new_size.scale_factor));
+            Ok(())
         }
 
-        // We're making things a bit more complicated by having both a system scale factor, which is
-        // used for HiDPI and also known to the host, and a user scale factor that the user can use
-        // to arbitrarily resize the GUI
-        self.scaling_factor.store(Some(factor));
-        true
+        fn destroyed(&mut self) {
+            self.host.destroyed();
+        }
     }
 
-    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
+    struct HostMainThreadCallerAdapter {
+        host: Box<dyn nice_plug_core::editor::HostMainThreadCaller>,
+    }
+    impl vizia::baseview::host::HostMainThreadCaller for HostMainThreadCallerAdapter {
+        fn call_main_thread(&mut self) {
+            self.host.call_main_thread();
+        }
+    }
+
+    vizia::baseview::host::Host::new()
+        .with_callbacks(HostCallbackAdapter {
+            host: host.callbacks,
+            scaling_ctx,
+        })
+        .with_main_thread(HostMainThreadCallerAdapter {
+            host: host.main_thread_caller,
+        })
+}
+
+/// The window handle used for [`ViziaEditor`].
+pub struct ViziaEditorHandle {
+    vizia_state: Arc<ViziaState>,
+    /// Shared with [`ViziaEditor::scaling_ctx`].
+    scaling_ctx: Arc<SystemScalingContext>,
+    emit_parameters_changed_event: Arc<AtomicBool>,
+    param_registry: ParamRegistry,
+    key_inject: Arc<KeyInjectState>,
+}
+
+impl ViziaEditorHandle {
+    fn parameters_changed(&self) {
         // Push the new value into the registry's signals — observers bound via `Binding::new`
         // wake up and rebuild. Also flag a `ParametersChanged` idle event for any widgets that
         // still rely on the older (pre-signal) notification path.
@@ -263,17 +448,122 @@ impl Editor for ViziaEditor {
         self.emit_parameters_changed_event
             .store(true, Ordering::Relaxed);
     }
+}
 
-    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
-        self.param_registry.flush_all();
-        self.emit_parameters_changed_event
-            .store(true, Ordering::Relaxed);
+impl EditorHandle for ViziaEditorHandle {
+    type Window = Window;
+    type Error = ApplicationError;
+
+    fn run_until_closed(window: Self::Window) -> Result<(), Self::Error> {
+        Ok(window.run_until_closed()?)
     }
 
-    fn param_values_changed(&self) {
-        self.param_registry.flush_all();
-        self.emit_parameters_changed_event
-            .store(true, Ordering::Relaxed);
+    fn set_parent(
+        &self,
+        parent: ParentWindowHandle,
+        window: &Self::Window,
+    ) -> Result<(), Self::Error> {
+        window.set_parent(&parent)?;
+
+        // This is baseview reported, it's the real system scale factor.
+        self.scaling_ctx
+            .scale_factor
+            .store(Some(window.size().scale_factor));
+
+        Ok(())
+    }
+
+    fn show(&self, window: &Self::Window) -> Result<(), Self::Error> {
+        Ok(window.show()?)
+    }
+
+    fn hide(&self, window: &Self::Window) -> Result<(), Self::Error> {
+        Ok(window.hide()?)
+    }
+
+    fn set_size(
+        &self,
+        new_size: NativeSize<u32>,
+        window: &Self::Window,
+    ) -> Result<(), Self::Error> {
+        let overridden = !self.scaling_ctx.matches(&self.vizia_state, new_size);
+
+        window.resize(new_size)?;
+
+        if overridden {
+            // This can be the size cached at another DPI scale.
+            // on next idle tick the correction should apply
+            self.scaling_ctx
+                .pending_correction
+                .store(true, Ordering::Release);
+            return Ok(());
+        }
+
+        self.scaling_ctx.settled.store(true, Ordering::Release);
+
+        let scale_factor = self.scaling_ctx.scale_factor();
+        let logical: LogicalSize<f64> = Size::from(new_size).to_logical(scale_factor);
+        let user_scale_factor = self.vizia_state.user_scale_factor();
+        self.vizia_state.set_inner_logical_size((
+            (logical.width / user_scale_factor).round() as u32,
+            (logical.height / user_scale_factor).round() as u32,
+        ));
+
+        Ok(())
+    }
+
+    fn adjust_size(
+        &self,
+        new_size: NativeSize<u32>,
+        window: &Self::Window,
+    ) -> Option<NativeSize<u32>> {
+        // This can be the size cached at another DPI scale.
+        if !self.scaling_ctx.matches(&self.vizia_state, new_size) {
+            let (size, _) = self.scaling_ctx.size_of(&self.vizia_state);
+            return Some(size);
+        }
+
+        let current_size = window.size();
+        Some(self.vizia_state.resize_hint().adjust_size(
+            new_size,
+            NativeSize::from_logical_or_physical(current_size.logical, current_size.physical),
+            current_size.scale_factor,
+        ))
+    }
+
+    fn set_fallback_scale_factor(
+        &self,
+        scale_factor: f64,
+        window: &Self::Window,
+    ) -> Result<(), Self::Error> {
+        window.suggest_fallback_scale_factor(scale_factor)?;
+        self.scaling_ctx
+            .fallback_scale_factor
+            .store(Some(scale_factor));
+        // A parented window may apply the suggestion right away, so pick up its scale factor.
+        // Before parenting it only reports a placeholder scale factor.
+        if self.scaling_ctx.scale_factor.load().is_some() {
+            self.scaling_ctx
+                .scale_factor
+                .store(Some(window.size().scale_factor));
+        }
+        Ok(())
+    }
+
+    fn host_main_thread_callback(&self, window: &Self::Window) {
+        window.host_main_thread_callback();
+    }
+
+    fn state_changed(&self) {
+        self.parameters_changed();
+    }
+
+    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
+        self.parameters_changed();
+    }
+
+    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
+        self.parameters_changed();
     }
 
     fn on_virtual_key_from_host(
@@ -334,44 +624,86 @@ impl Editor for ViziaEditor {
             VirtualKeyCode::NumpadDivide => Some(KeyInject::Char('/')),
             VirtualKeyCode::Equals => Some(KeyInject::Char('=')),
 
-            VirtualKeyCode::Backspace => {
-                Some(KeyInject::ControlKey(Code::Backspace, Key::Backspace))
+            VirtualKeyCode::Backspace => Some(KeyInject::ControlKey(
+                Code::Backspace,
+                Key::Named(NamedKey::Backspace),
+            )),
+            VirtualKeyCode::Tab => {
+                Some(KeyInject::ControlKey(Code::Tab, Key::Named(NamedKey::Tab)))
             }
-            VirtualKeyCode::Tab => Some(KeyInject::ControlKey(Code::Tab, Key::Tab)),
-            VirtualKeyCode::Return => Some(KeyInject::ControlKey(Code::Enter, Key::Enter)),
-            VirtualKeyCode::NumpadEnter => {
-                Some(KeyInject::ControlKey(Code::NumpadEnter, Key::Enter))
+            VirtualKeyCode::Return => Some(KeyInject::ControlKey(
+                Code::Enter,
+                Key::Named(NamedKey::Enter),
+            )),
+            VirtualKeyCode::NumpadEnter => Some(KeyInject::ControlKey(
+                Code::NumpadEnter,
+                Key::Named(NamedKey::Enter),
+            )),
+            VirtualKeyCode::Pause => Some(KeyInject::ControlKey(
+                Code::Pause,
+                Key::Named(NamedKey::Pause),
+            )),
+            VirtualKeyCode::Escape => Some(KeyInject::ControlKey(
+                Code::Escape,
+                Key::Named(NamedKey::Escape),
+            )),
+            VirtualKeyCode::End => {
+                Some(KeyInject::ControlKey(Code::End, Key::Named(NamedKey::End)))
             }
-            VirtualKeyCode::Pause => Some(KeyInject::ControlKey(Code::Pause, Key::Pause)),
-            VirtualKeyCode::Escape => Some(KeyInject::ControlKey(Code::Escape, Key::Escape)),
-            VirtualKeyCode::End => Some(KeyInject::ControlKey(Code::End, Key::End)),
-            VirtualKeyCode::Home => Some(KeyInject::ControlKey(Code::Home, Key::Home)),
-            VirtualKeyCode::ArrowLeft => {
-                Some(KeyInject::ControlKey(Code::ArrowLeft, Key::ArrowLeft))
+            VirtualKeyCode::Home => Some(KeyInject::ControlKey(
+                Code::Home,
+                Key::Named(NamedKey::Home),
+            )),
+            VirtualKeyCode::ArrowLeft => Some(KeyInject::ControlKey(
+                Code::ArrowLeft,
+                Key::Named(NamedKey::ArrowLeft),
+            )),
+            VirtualKeyCode::ArrowUp => Some(KeyInject::ControlKey(
+                Code::ArrowUp,
+                Key::Named(NamedKey::ArrowUp),
+            )),
+            VirtualKeyCode::ArrowRight => Some(KeyInject::ControlKey(
+                Code::ArrowRight,
+                Key::Named(NamedKey::ArrowRight),
+            )),
+            VirtualKeyCode::ArrowDown => Some(KeyInject::ControlKey(
+                Code::ArrowDown,
+                Key::Named(NamedKey::ArrowDown),
+            )),
+            VirtualKeyCode::PageUp => Some(KeyInject::ControlKey(
+                Code::PageUp,
+                Key::Named(NamedKey::PageUp),
+            )),
+            VirtualKeyCode::PageDown => Some(KeyInject::ControlKey(
+                Code::PageDown,
+                Key::Named(NamedKey::PageDown),
+            )),
+            VirtualKeyCode::Insert => Some(KeyInject::ControlKey(
+                Code::Insert,
+                Key::Named(NamedKey::Insert),
+            )),
+            VirtualKeyCode::Delete => Some(KeyInject::ControlKey(
+                Code::Delete,
+                Key::Named(NamedKey::Delete),
+            )),
+            VirtualKeyCode::F1 => Some(KeyInject::ControlKey(Code::F1, Key::Named(NamedKey::F1))),
+            VirtualKeyCode::F2 => Some(KeyInject::ControlKey(Code::F2, Key::Named(NamedKey::F2))),
+            VirtualKeyCode::F3 => Some(KeyInject::ControlKey(Code::F3, Key::Named(NamedKey::F3))),
+            VirtualKeyCode::F4 => Some(KeyInject::ControlKey(Code::F4, Key::Named(NamedKey::F4))),
+            VirtualKeyCode::F5 => Some(KeyInject::ControlKey(Code::F5, Key::Named(NamedKey::F5))),
+            VirtualKeyCode::F6 => Some(KeyInject::ControlKey(Code::F6, Key::Named(NamedKey::F6))),
+            VirtualKeyCode::F7 => Some(KeyInject::ControlKey(Code::F7, Key::Named(NamedKey::F7))),
+            VirtualKeyCode::F8 => Some(KeyInject::ControlKey(Code::F8, Key::Named(NamedKey::F8))),
+            VirtualKeyCode::F9 => Some(KeyInject::ControlKey(Code::F9, Key::Named(NamedKey::F9))),
+            VirtualKeyCode::F10 => {
+                Some(KeyInject::ControlKey(Code::F10, Key::Named(NamedKey::F10)))
             }
-            VirtualKeyCode::ArrowUp => Some(KeyInject::ControlKey(Code::ArrowUp, Key::ArrowUp)),
-            VirtualKeyCode::ArrowRight => {
-                Some(KeyInject::ControlKey(Code::ArrowRight, Key::ArrowRight))
+            VirtualKeyCode::F11 => {
+                Some(KeyInject::ControlKey(Code::F11, Key::Named(NamedKey::F11)))
             }
-            VirtualKeyCode::ArrowDown => {
-                Some(KeyInject::ControlKey(Code::ArrowDown, Key::ArrowDown))
+            VirtualKeyCode::F12 => {
+                Some(KeyInject::ControlKey(Code::F12, Key::Named(NamedKey::F12)))
             }
-            VirtualKeyCode::PageUp => Some(KeyInject::ControlKey(Code::PageUp, Key::PageUp)),
-            VirtualKeyCode::PageDown => Some(KeyInject::ControlKey(Code::PageDown, Key::PageDown)),
-            VirtualKeyCode::Insert => Some(KeyInject::ControlKey(Code::Insert, Key::Insert)),
-            VirtualKeyCode::Delete => Some(KeyInject::ControlKey(Code::Delete, Key::Delete)),
-            VirtualKeyCode::F1 => Some(KeyInject::ControlKey(Code::F1, Key::F1)),
-            VirtualKeyCode::F2 => Some(KeyInject::ControlKey(Code::F2, Key::F2)),
-            VirtualKeyCode::F3 => Some(KeyInject::ControlKey(Code::F3, Key::F3)),
-            VirtualKeyCode::F4 => Some(KeyInject::ControlKey(Code::F4, Key::F4)),
-            VirtualKeyCode::F5 => Some(KeyInject::ControlKey(Code::F5, Key::F5)),
-            VirtualKeyCode::F6 => Some(KeyInject::ControlKey(Code::F6, Key::F6)),
-            VirtualKeyCode::F7 => Some(KeyInject::ControlKey(Code::F7, Key::F7)),
-            VirtualKeyCode::F8 => Some(KeyInject::ControlKey(Code::F8, Key::F8)),
-            VirtualKeyCode::F9 => Some(KeyInject::ControlKey(Code::F9, Key::F9)),
-            VirtualKeyCode::F10 => Some(KeyInject::ControlKey(Code::F10, Key::F10)),
-            VirtualKeyCode::F11 => Some(KeyInject::ControlKey(Code::F11, Key::F11)),
-            VirtualKeyCode::F12 => Some(KeyInject::ControlKey(Code::F12, Key::F12)),
 
             _ => None,
         };
@@ -396,22 +728,10 @@ impl Editor for ViziaEditor {
     }
 }
 
-/// The window handle used for [`ViziaEditor`].
-struct ViziaEditorHandle {
-    vizia_state: Arc<ViziaState>,
-    window: WindowHandle,
-    param_registry: ParamRegistry,
-}
-
-/// The window handle enum stored within 'WindowHandle' contains raw pointers. Is there a way around
-/// having this requirement?
-unsafe impl Send for ViziaEditorHandle {}
-
 impl Drop for ViziaEditorHandle {
     fn drop(&mut self) {
         self.vizia_state.open.store(false, Ordering::Release);
-        // XXX: This should automatically happen when the handle gets dropped, but apparently not
-        self.window.close();
+        self.scaling_ctx.reset();
         self.param_registry.clear_signals();
     }
 }

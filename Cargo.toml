@@ -13,9 +13,9 @@ members = ["xtask", "examples/gain_gui"]
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-nice-plug-core = "0.1.4"
-vizia = { git = "https://github.com/vizia/vizia", rev = "bbf98e643333d2533983f5866296036c34284018", default-features = false, features = ["baseview", "clipboard", "x11"] }
-vizia_reactive = { git = "https://github.com/vizia/vizia", rev = "bbf98e643333d2533983f5866296036c34284018" }
+nice-plug-core = "0.4.2"
+vizia = { git = "https://github.com/vizia/vizia", rev = "3455fa67cb692fc4dcccfe749cccae69568d7d17", default-features = false, features = ["baseview", "clipboard", "x11"] }
+vizia_reactive = { git = "https://github.com/vizia/vizia", rev = "3455fa67cb692fc4dcccfe749cccae69568d7d17" }
 # vizia = { path = "../vizia", default_features = false, features = ["baseview", "clipboard", "x11"] }
 
 crossbeam = "0.8"
@@ -26,7 +26,6 @@ crossbeam = "0.8"
 parking_lot = "0.12"
 # To make the state persistable
 serde = { version = "1.0", features = ["derive"] }
-
 
 # [profile.release]
 # lto = "thin"
